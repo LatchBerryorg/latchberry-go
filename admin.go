@@ -21,7 +21,7 @@ type Page struct {
 // AdminOptions configures an Admin client.
 type AdminOptions struct {
 	SecretKey  string        // lb_live_sk_... or lb_test_sk_... (required)
-	APIBase    string        // default DefaultAPIBase
+	APIBase    string        // default OriginAPIBase (admin calls never use the edge or a fallback)
 	Timeout    time.Duration // default 30s (ignored when HTTPClient is set)
 	HTTPClient *http.Client
 }
@@ -49,7 +49,7 @@ func NewAdmin(o AdminOptions) (*Admin, error) {
 	}
 	a := &Admin{secret: o.SecretKey, apiBase: strings.TrimRight(o.APIBase, "/"), hc: o.HTTPClient}
 	if a.apiBase == "" {
-		a.apiBase = DefaultAPIBase
+		a.apiBase = OriginAPIBase
 	}
 	if a.hc == nil {
 		t := o.Timeout

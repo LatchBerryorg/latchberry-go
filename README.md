@@ -13,14 +13,19 @@ offline license files, manage licenses from your backend and verify webhooks.
 Today, download the module from our site and point your `go.mod` at it:
 
 ```bash
-curl -LO https://latchberry.vercel.app/sdk/go/latchberry-go-1.0.0.zip
-unzip latchberry-go-1.0.0.zip -d third_party/latchberry-go
-go mod edit -require=github.com/latchberryorg/latchberry-go@v1.0.0
+curl -LO https://latchberry.vercel.app/sdk/go/latchberry-go-1.0.1.zip
+unzip latchberry-go-1.0.1.zip -d third_party/latchberry-go
+go mod edit -require=github.com/latchberryorg/latchberry-go@v1.0.1
 go mod edit -replace=github.com/latchberryorg/latchberry-go=./third_party/latchberry-go
 ```
 
-(`go get github.com/latchberryorg/latchberry-go` and pkg.go.dev: **coming soon**, once the public
-repository is live. Your imports will not change.)
+Or with the Go toolchain (same module path, so your imports never change):
+
+```bash
+go get github.com/latchberryorg/latchberry-go@v1.0.1
+```
+
+Source: https://github.com/LatchBerryorg/latchberry-go · Reference: https://pkg.go.dev/github.com/latchberryorg/latchberry-go
 
 ```go
 import "github.com/latchberryorg/latchberry-go"
@@ -96,9 +101,30 @@ func main() {
 Calls use `Fingerprint()` automatically. Pass `WithFingerprint("...")` to use another one,
 `WithoutFingerprint()` to send none, or set `Options.DisableAutoFingerprint`.
 
-Options: `APIBase` (default `https://latchberry.vercel.app/v1`), `CacheDir`, `MemoryCache`,
-`Timeout` (10 s), `PublishableKey`, `Version`, `Platform`, `HTTPClient` (proxies, custom
+Options: `APIBase` (default `https://latchberry-edge.latchberry.workers.dev/v1`, the edge),
+`FallbackAPIBase` / `DisableFallback` (see below), `CacheDir`, `MemoryCache`, `Timeout` (10 s per attempt), `PublishableKey`, `Version`, `Platform`, `HTTPClient` (proxies, custom
 transports), `Now` (clock override for tests).
+
+## Endpoints and fallback
+
+The client talks to the Cloudflare edge by default: `https://latchberry-edge.latchberry.workers.dev/v1`
+(`DefaultAPIBase`). If a call to the edge fails with a network error, a timeout, HTTP 429 or any 5xx,
+the SDK repeats the same request once against the origin, `https://latchberry.vercel.app/v1`
+(`OriginAPIBase`). Only if that also fails does it fall back to the cached signed lease. Other answers
+(2xx, 4xx except 429) are final and never retried. Both endpoints sign with the same product key, so the
+pinned public key verifies either answer. Worst case before the lease is used: 2 x `Timeout`.
+
+```go
+latchberry.New(latchberry.Options{Product: p, PublicKey: k})                        // edge, then origin
+latchberry.New(latchberry.Options{Product: p, PublicKey: k, DisableFallback: true}) // edge only
+latchberry.New(latchberry.Options{Product: p, PublicKey: k, APIBase: latchberry.OriginAPIBase}) // origin only
+latchberry.New(latchberry.Options{Product: p, PublicKey: k, APIBase: "https://a.example/v1", FallbackAPIBase: "https://b.example/v1"})
+```
+
+Setting `APIBase` turns the automatic fallback off unless you also set `FallbackAPIBase`.
+`DisableFallback: true` turns it off (Go has no "explicitly empty" string, so this flag replaces the
+empty-string switch the other SDKs use). `client.APIBase()` / `client.FallbackAPIBase()` report the
+effective values. `Admin` always uses the origin and never falls back.
 
 ## Leases and offline use
 
@@ -196,8 +222,14 @@ device. Apps built with any Latchberry SDK on one machine count as one device.
 ## Testing
 
 ```bash
-go test ./...                                 # shared vectors, lease cache, webhooks, mock-API flow (needs node)
-LATCHBERRY_LIVE=1 go test -run TestLive ./... # against the live API
+go test ./...                                 # shared vectors, lease cache, webhooks, mock-API flow and
+                                              # edge -> origin fallback vs two mock APIs (needs node)
+LATCHBERRY_LIVE=1 go test -run TestLive ./... # two validate calls against the deployed edge (LATCHBERRY_LIVE_FP = activated test fingerprint)
 ```
+
+## Changelog
+
+- 1.0.1: Default endpoint is the Cloudflare edge; on 429/5xx/timeout/network error the SDK retries once against the origin before using the cached lease. New `FallbackAPIBase` / `DisableFallback` options, `OriginAPIBase`, `FetchPublicKeyFrom`.
+- 1.0.0: First release.
 
 MIT License.

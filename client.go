@@ -23,14 +23,25 @@ import (
 	"time"
 )
 
-// DefaultAPIBase is the API root used when Options.APIBase is empty.
-const DefaultAPIBase = "https://latchberry.vercel.app/v1"
+// DefaultAPIBase is the client API root used when Options.APIBase is empty:
+// the Cloudflare edge.
+const DefaultAPIBase = "https://latchberry-edge.latchberry.workers.dev/v1"
+
+// OriginAPIBase is the origin API (Vercel): the client fallback when
+// Options.APIBase is empty, and the Admin default.
+const OriginAPIBase = "https://latchberry.vercel.app/v1"
 
 // Options configures a Client.
 type Options struct {
 	Product   string // product id, e.g. "prod_8Kx2mQ" (required)
 	PublicKey string // product Ed25519 public key, standard base64 from the dashboard (required, pinned)
-	APIBase   string // default DefaultAPIBase
+	APIBase   string // default DefaultAPIBase (the edge); setting it turns the automatic fallback off
+
+	// FallbackAPIBase is retried once when a call to APIBase fails with a
+	// network error, timeout, HTTP 429 or 5xx. Default: OriginAPIBase when
+	// APIBase is empty, none when APIBase is set. DisableFallback turns it off.
+	FallbackAPIBase string
+	DisableFallback bool
 
 	// CacheDir is the folder for the signed lease cache. "" = per-user cache
 	// folder (%LOCALAPPDATA%\Latchberry\cache, ~/Library/Caches/Latchberry,
@@ -38,7 +49,7 @@ type Options struct {
 	CacheDir    string
 	MemoryCache bool
 
-	Timeout        time.Duration // HTTP timeout, default 10s (ignored when HTTPClient is set)
+	Timeout        time.Duration // HTTP timeout per attempt, default 10s (ignored when HTTPClient is set)
 	PublishableKey string        // optional lb_live_pk_... sent as Bearer token
 	Version        string        // your app version, sent with validate/activate
 	Platform       string        // platform label, default runtime.GOOS
@@ -56,6 +67,7 @@ type Client struct {
 	product  string
 	pub      ed25519.PublicKey
 	apiBase  string
+	fallback string // "" = no fallback
 	cacheDir string // "" = memory only
 	pk       string
 	version  string
@@ -89,9 +101,7 @@ func New(o Options) (*Client, error) {
 		hc:       o.HTTPClient,
 		memory:   map[string]map[string]string{},
 	}
-	if c.apiBase == "" {
-		c.apiBase = DefaultAPIBase
-	}
+	c.apiBase, c.fallback = resolveBases(o.APIBase, o.FallbackAPIBase, o.DisableFallback)
 	if c.platform == "" {
 		c.platform = runtime.GOOS
 	}
@@ -113,6 +123,27 @@ func New(o Options) (*Client, error) {
 	}
 	return c, nil
 }
+
+func resolveBases(apiBase, fallback string, disable bool) (string, string) {
+	apiBase = strings.TrimRight(apiBase, "/")
+	fallback = strings.TrimRight(fallback, "/")
+	if apiBase == "" {
+		apiBase = DefaultAPIBase
+		if fallback == "" {
+			fallback = OriginAPIBase
+		}
+	}
+	if disable || fallback == apiBase {
+		fallback = ""
+	}
+	return apiBase, fallback
+}
+
+// APIBase returns the primary API root.
+func (c *Client) APIBase() string { return c.apiBase }
+
+// FallbackAPIBase returns the fallback API root ("" = no fallback).
+func (c *Client) FallbackAPIBase() string { return c.fallback }
 
 // DefaultCacheDir is the per-user cache folder shared with the other SDKs.
 func DefaultCacheDir() string {
@@ -227,7 +258,7 @@ func (c *Client) call(ctx context.Context, action string, body map[string]any, f
 	if fp != "" {
 		payload["fingerprint"] = fp
 	}
-	status, text, err := doRequest(ctx, c.hc, "POST", c.apiBase+"/client/"+action, payload, c.headers())
+	status, text, err := doRequestFallback(ctx, c.hc, "POST", c.apiBase, c.fallback, "/client/"+action, payload, c.headers())
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +588,7 @@ func (c *Client) Ping(ctx context.Context) (map[string]any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	status, text, err := doRequest(ctx, c.hc, "GET", c.apiBase+"/client/ping", nil, c.headers())
+	status, text, err := doRequestFallback(ctx, c.hc, "GET", c.apiBase, c.fallback, "/client/ping", nil, c.headers())
 	if err != nil {
 		return nil, err
 	}
@@ -571,15 +602,20 @@ func (c *Client) Ping(ctx context.Context) (map[string]any, error) {
 
 // FetchPublicKey fetches a product's public key (base64). Tooling helper
 // only: ship the key pinned in your app instead of fetching it at runtime.
+// apiBase "" = the edge with the origin as fallback.
 func FetchPublicKey(ctx context.Context, product, apiBase string) (string, error) {
+	return FetchPublicKeyFrom(ctx, product, apiBase, "")
+}
+
+// FetchPublicKeyFrom is FetchPublicKey with an explicit fallback API root
+// (same defaults as Options.APIBase / Options.FallbackAPIBase).
+func FetchPublicKeyFrom(ctx context.Context, product, apiBase, fallbackAPIBase string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if apiBase == "" {
-		apiBase = DefaultAPIBase
-	}
-	u := strings.TrimRight(apiBase, "/") + "/client/products/" + product + "/public-key"
-	status, text, err := doRequest(ctx, &http.Client{Timeout: 10 * time.Second}, "GET", u, nil, nil)
+	primary, fallback := resolveBases(apiBase, fallbackAPIBase, false)
+	status, text, err := doRequestFallback(ctx, &http.Client{Timeout: 10 * time.Second}, "GET", primary, fallback,
+		"/client/products/"+product+"/public-key", nil, nil)
 	if err != nil {
 		return "", err
 	}

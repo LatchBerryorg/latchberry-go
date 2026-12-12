@@ -11,7 +11,7 @@ import (
 )
 
 // Version of this SDK.
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 const userAgent = "latchberry-go/" + Version
 
@@ -63,6 +63,24 @@ func doRequest(ctx context.Context, hc *http.Client, method, u string, body any,
 		return 0, "", &Error{Code: "NETWORK_ERROR", Message: "Reading the response failed: " + err.Error(), cause: err}
 	}
 	return resp.StatusCode, string(b), nil
+}
+
+// doRequestFallback sends the request to primary+path; on a network error,
+// timeout, HTTP 429 or 5xx it repeats the same request once against
+// fallback+path (when fallback is not empty). Any other answer is final.
+func doRequestFallback(ctx context.Context, hc *http.Client, method, primary, fallback, path string, body any, headers map[string]string) (int, string, error) {
+	status, text, err := doRequest(ctx, hc, method, primary+path, body, headers)
+	if fallback == "" {
+		return status, text, err
+	}
+	if err != nil {
+		if e := AsError(err); e == nil || e.Code != "NETWORK_ERROR" {
+			return status, text, err
+		}
+	} else if status != 429 && status < 500 {
+		return status, text, nil
+	}
+	return doRequest(ctx, hc, method, fallback+path, body, headers)
 }
 
 // parseResponse parses JSON, returning an API *Error for non-2xx answers

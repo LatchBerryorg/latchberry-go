@@ -542,38 +542,171 @@ func TestFlowMock(t *testing.T) {
 	})
 }
 
+// ------------------------------------------------ edge -> origin fallback
+
+func TestFallbackMock(t *testing.T) {
+	v := loadVectors(t)
+	primary, proot := startMock(t)
+	fallback, froot := startMock(t)
+	const closed = "http://127.0.0.1:9/v1" // nothing listens on the discard port -> connection refused
+	const fp = "fallback-device-1"
+	ctx := context.Background()
+	control := func(root, body string) {
+		resp, err := http.Post(root+"/__control", "application/json", strings.NewReader(body))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+	hits := func(root string) float64 {
+		resp, err := http.Get(root + "/__state")
+		if err != nil {
+			return -1
+		}
+		defer resp.Body.Close()
+		var s map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&s)
+		h, _ := s["hits"].(float64)
+		return h
+	}
+	reset := func(pmode, fmode string) {
+		control(proot, `{"mode":"`+pmode+`","hits":0}`)
+		control(froot, `{"mode":"`+fmode+`","hits":0}`)
+	}
+	client := func(o Options) *Client {
+		o.Product, o.PublicKey, o.MemoryCache, o.Timeout = "prod_TEST01", v.PublicKey, true, 3*time.Second
+		c, err := New(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	// The license and its device live on the fallback mock only.
+	admin, _ := NewAdmin(AdminOptions{SecretKey: "lb_test_sk_mock", APIBase: fallback})
+	lic, err := admin.Licenses.Create(ctx, LicenseCreate{Product: "prod_TEST01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := lic["key"].(string)
+	if _, err := client(Options{APIBase: fallback}).Activate(ctx, key, WithFingerprint(fp)); err != nil {
+		t.Fatal(err)
+	}
+	lb := client(Options{APIBase: primary, FallbackAPIBase: fallback})
+	validate := func(c *Client) (*Result, error) { return c.Validate(ctx, key, WithFingerprint(fp), Force()) }
+
+	t.Run("fallback_on_429", func(t *testing.T) {
+		reset("ratelimit", "normal")
+		r, err := validate(lb)
+		if err != nil || !r.Valid || r.Offline || hits(proot) != 1 || hits(froot) != 1 {
+			t.Fatalf("%v %v p=%v f=%v", r, err, hits(proot), hits(froot))
+		}
+	})
+	t.Run("fallback_on_503", func(t *testing.T) {
+		reset("down", "normal")
+		r, err := validate(lb)
+		if err != nil || !r.Valid || r.Offline || hits(froot) != 1 {
+			t.Fatalf("%v %v f=%v", r, err, hits(froot))
+		}
+	})
+	t.Run("fallback_on_refused", func(t *testing.T) {
+		reset("normal", "normal")
+		r, err := validate(client(Options{APIBase: closed, FallbackAPIBase: fallback}))
+		if err != nil || !r.Valid || r.Offline || hits(froot) != 1 {
+			t.Fatalf("%v %v f=%v", r, err, hits(froot))
+		}
+	})
+	for _, c := range []struct {
+		mode, code string
+		status     int
+	}{{"notfound", "not_found", 404}, {"badreq", "invalid_request", 400}} {
+		t.Run("no_fallback_on_4xx_"+c.mode, func(t *testing.T) {
+			reset(c.mode, "normal")
+			_, err := validate(lb)
+			e := AsError(err)
+			if e == nil || e.Code != c.code || e.Status != c.status || hits(froot) != 0 {
+				t.Fatalf("%v f=%v", err, hits(froot))
+			}
+		})
+	}
+	t.Run("no_fallback_when_api_base_set", func(t *testing.T) {
+		reset("down", "normal")
+		only := client(Options{APIBase: primary})
+		if only.FallbackAPIBase() != "" {
+			t.Fatalf("fallback = %q", only.FallbackAPIBase())
+		}
+		_, err := validate(only)
+		e := AsError(err)
+		if e == nil || !e.IsNetwork() || e.Status != 503 || hits(proot) != 1 || hits(froot) != 0 {
+			t.Fatalf("%v p=%v f=%v", err, hits(proot), hits(froot))
+		}
+	})
+	t.Run("both_down_uses_lease", func(t *testing.T) {
+		reset("down", "normal")
+		good, err := validate(lb) // served by the fallback, lease cached
+		if err != nil || !good.Valid {
+			t.Fatalf("prior validate: %v %v", good, err)
+		}
+		control(froot, `{"mode":"down"}`)
+		r, err := validate(lb)
+		if err != nil || !r.Valid || !r.Offline || hits(froot) != 2 {
+			t.Fatalf("%v %v f=%v", r, err, hits(froot))
+		}
+	})
+	t.Run("fallback used by Ping and FetchPublicKeyFrom", func(t *testing.T) {
+		reset("down", "normal")
+		p, err := lb.Ping(ctx)
+		k, err2 := FetchPublicKeyFrom(ctx, "prod_TEST01", primary, fallback)
+		if err != nil || err2 != nil || p["ok"] != true || k != v.PublicKey || hits(froot) != 2 {
+			t.Fatalf("%v %v %v f=%v", p, err, err2, hits(froot))
+		}
+	})
+	t.Run("DisableFallback", func(t *testing.T) {
+		c := client(Options{DisableFallback: true})
+		if c.APIBase() != DefaultAPIBase || c.FallbackAPIBase() != "" {
+			t.Fatalf("%s %q", c.APIBase(), c.FallbackAPIBase())
+		}
+	})
+	t.Run("defaults", func(t *testing.T) {
+		c := client(Options{})
+		adm, _ := NewAdmin(AdminOptions{SecretKey: "lb_test_sk_mock"})
+		if c.APIBase() != "https://latchberry-edge.latchberry.workers.dev/v1" || c.APIBase() != DefaultAPIBase ||
+			c.FallbackAPIBase() != "https://latchberry.vercel.app/v1" || c.FallbackAPIBase() != OriginAPIBase ||
+			adm.apiBase != OriginAPIBase {
+			t.Fatalf("%s %s admin=%s", c.APIBase(), c.FallbackAPIBase(), adm.apiBase)
+		}
+	})
+}
+
 // ------------------------------------------------------------- live API
 
+// TestLive makes two single validate calls against the deployed edge with
+// default settings (no activation). LATCHBERRY_LIVE_FP = the already
+// activated test fingerprint (default: ../live-fixture-fp.txt).
 func TestLive(t *testing.T) {
 	if os.Getenv("LATCHBERRY_LIVE") != "1" {
-		t.Skip("set LATCHBERRY_LIVE=1 to run against https://latchberry.vercel.app")
+		t.Skip("set LATCHBERRY_LIVE=1 to run against the deployed API")
+	}
+	fp := strings.TrimSpace(os.Getenv("LATCHBERRY_LIVE_FP"))
+	if fp == "" {
+		b, err := os.ReadFile(filepath.Join("..", "live-fixture-fp.txt"))
+		if err != nil {
+			t.Skip("set LATCHBERRY_LIVE_FP")
+		}
+		fp = strings.TrimSpace(string(b))
 	}
 	ctx := context.Background()
 	lb, err := New(Options{Product: "prod_zN5WnJXf94", PublicKey: "0sYNXlXaHI4h++GEGLJauvOsMMCWCPLVTpxOm+PMOlA=", MemoryCache: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := lb.Ping(ctx)
-	if err != nil || p["ok"] != true {
-		t.Fatalf("ping: %v %v", p, err)
+	t.Logf("bases: %s -> %s", lb.APIBase(), lb.FallbackAPIBase())
+	r, err := lb.Validate(ctx, "EMHL-U5XW-S62X-TP3M", WithFingerprint(fp), Force())
+	if err != nil || !r.Valid || r.Code != "VALID" || r.Offline {
+		t.Fatalf("validate (fp): %v %v", r, err)
 	}
-	r, err := lb.Validate(ctx, "EMHL-U5XW-S62X-TP3M", WithoutFingerprint(), Force())
-	if err != nil {
-		t.Fatalf("validate: %v", err)
+	t.Logf("live validate (fp): %v %s", r, r.Detail)
+	r2, err := lb.Validate(ctx, "EMHL-U5XW-S62X-TP3M", WithoutFingerprint(), Force())
+	if err != nil || r2.Valid || r2.Code != "NOT_ACTIVATED" {
+		t.Fatalf("validate (no fp): %v %v", r2, err)
 	}
-	t.Logf("live validate (no fingerprint): %v %s", r, r.Detail)
-	if r.Code != "NOT_ACTIVATED" && !r.Valid {
-		t.Fatalf("unexpected code %s", r.Code)
-	}
-	const fp = "d3058c2ad26b99b0718648003cec1a7330d59ac1d64af232b4173a7c46d967ec" // the one shared test fingerprint
-	a, err := lb.Activate(ctx, "EMHL-U5XW-S62X-TP3M", WithFingerprint(fp), WithName("sdk-matrix-go"))
-	if err != nil {
-		t.Fatalf("activate: %v", err)
-	}
-	t.Logf("live activate: %v %s", a, a.Detail)
-	r2, err := lb.Validate(ctx, "EMHL-U5XW-S62X-TP3M", WithFingerprint(fp), Force())
-	if err != nil {
-		t.Fatalf("validate fp: %v", err)
-	}
-	t.Logf("live validate (fp): %v %s", r2, r2.Detail)
+	t.Logf("live validate (no fingerprint): %v %s", r2, r2.Detail)
 }
